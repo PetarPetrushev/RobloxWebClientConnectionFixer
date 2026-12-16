@@ -1,0 +1,13 @@
+services:
+  relay:
+    build: .
+    container_name: rbx-wt-relay
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      LISTEN_ADDR: ":8080"
+      # Optional: set a shared secret token (or pass ?token=... from Chrome)
+      # RELAY_AUTH_TOKEN: "change-me"
+      # Optional: explicit public HTTPS URL shown on the status page
+      # RELAY_PUBLIC_URL: "https://relay.example.com"

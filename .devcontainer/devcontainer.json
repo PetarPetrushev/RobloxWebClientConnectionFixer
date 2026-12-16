@@ -1,0 +1,19 @@
+{
+  "name": "Roblox Web Client HTTPS Relay",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/go:1": {
+      "version": "1.24"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": {
+      "label": "Roblox Relay Server",
+      "onAutoForward": "notify",
+      "protocol": "http"
+    }
+  },
+  "postCreateCommand": "cd relay && go mod download && go build -o bin/rbx-wt-relay ./cmd/relay && chmod +x ../start-relay.sh"
+}

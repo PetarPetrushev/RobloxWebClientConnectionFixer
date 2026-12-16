@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "name": "Roblox Web Client Connection Fixer",
+  "version": "1.0.0",
+  "description": "Tunnels Roblox Web Client WebTransport (QUIC/UDP) connections over standard TCP HTTPS (port 443) via your self-hosted or Codespaces relay.",
+  "permissions": [
+    "storage",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://play.roblox.com/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "csp_relax",
+        "enabled": true,
+        "path": "rules/csp_relax.json"
+      }
+    ]
+  },
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "Roblox Web Client Connection Fixer",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://play.roblox.com/*"],
+      "js": ["content/wt-shim.js", "content/main-hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": ["https://play.roblox.com/*"],
+      "js": ["content/bridge.js"],
+      "run_at": "document_start",
+      "world": "ISOLATED",
+      "all_frames": true
+    }
+  ]
+}

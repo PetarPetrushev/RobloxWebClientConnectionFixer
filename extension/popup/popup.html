@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Roblox Connection Fixer</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="title-wrap">
+        <h1>Roblox HTTPS Relay</h1>
+        <p class="subtitle">TCP :443 WebTransport Fixer</p>
+      </div>
+      <span id="status-pill" class="pill pill-on">Active</span>
+    </header>
+
+    <section class="card">
+      <label class="toggle-row" for="enabled">
+        <span>Enable Connection Fixer</span>
+        <input type="checkbox" id="enabled" />
+      </label>
+
+      <label class="toggle-row" for="promptOnLoad">
+        <span>Prompt for Relay Link on Roblox Load</span>
+        <input type="checkbox" id="promptOnLoad" />
+      </label>
+    </section>
+
+    <section class="card form-card">
+      <div class="field">
+        <label for="relayUrl">Relay Server Link</label>
+        <input
+          type="text"
+          id="relayUrl"
+          placeholder="https://your-codespace-8080.app.github.dev"
+          spellcheck="false"
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="field">
+        <label for="authToken">Auth Token <span class="muted">(optional)</span></label>
+        <input
+          type="password"
+          id="authToken"
+          placeholder="Auto-extracted from ?token= if pasted"
+          spellcheck="false"
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="row-2">
+        <div class="field">
+          <label for="transportMode">Transport Mode</label>
+          <select id="transportMode">
+            <option value="auto">Auto (WSS → HTTPS)</option>
+            <option value="ws">WebSocket (WSS)</option>
+            <option value="http">Pure HTTPS Stream</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="interceptMode">Target Scope</label>
+          <select id="interceptMode">
+            <option value="roblox">Roblox Only</option>
+            <option value="all">All WebTransport</option>
+          </select>
+        </div>
+      </div>
+
+      <label class="toggle-row compact" for="debugLogs">
+        <span>Verbose DevTools Console Logs</span>
+        <input type="checkbox" id="debugLogs" />
+      </label>
+
+      <div class="actions">
+        <button id="saveBtn" class="btn btn-primary" type="button">Save Settings</button>
+        <button id="testBtn" class="btn btn-secondary" type="button">Test Relay</button>
+      </div>
+
+      <div id="feedback" class="feedback" hidden></div>
+    </section>
+
+    <section class="card logs-card">
+      <div class="logs-header">
+        <span>Recent Diagnostics</span>
+        <button id="clearLogsBtn" class="btn-link" type="button">Clear</button>
+      </div>
+      <div id="logsList" class="logs-list">
+        <div class="log-empty">No events captured yet. Open play.roblox.com to start.</div>
+      </div>
+    </section>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

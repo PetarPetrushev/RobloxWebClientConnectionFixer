@@ -1,0 +1,9 @@
+# Build outputs & local secrets
+relay/bin/
+.relay-token
+*.log
+
+# Node / OS artifacts
+node_modules/
+.DS_Store
+Thumbs.db

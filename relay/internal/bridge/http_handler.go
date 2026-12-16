@@ -94,11 +94,14 @@ func (h *Handler) handleHTTPOpen(w http.ResponseWriter, r *http.Request) {
 		id:      sid,
 		handler: h,
 		sess:    sess,
-		downCh:  make(chan protocol.Frame, 512),
+		downCh:  make(chan protocol.Frame, 128),
 		doneCh:  make(chan struct{}),
 	}
 
 	hs.bridge = NewSessionBridge(sess, h.cfg.MaxStreamsPerSession, func(f protocol.Frame) error {
+		if f.Type == protocol.FrameDatagram && len(hs.downCh) >= 32 {
+			return nil
+		}
 		select {
 		case hs.downCh <- f:
 			return nil

@@ -33,7 +33,7 @@ const (
 	wtDraftRespHeaderKey  = "Sec-Webtransport-Http3-Draft"
 
 	maxCloseReasonBytes = 1024
-	defaultMaxDatagram  = 1200
+	defaultMaxDatagram  = 1140
 )
 
 // ConnectError mirrors browser WebTransportError metadata across the relay.
@@ -171,16 +171,23 @@ func (s *Session) OpenBidiStream(ctx context.Context) (*quic.Stream, error) {
 	return str, nil
 }
 
+func (s *Session) closedErr() error {
+	if err := s.ClosedInfo().Err; err != nil {
+		return err
+	}
+	return context.Canceled
+}
+
 // AcceptUniStream waits for the next server-initiated unidirectional stream.
 func (s *Session) AcceptUniStream(ctx context.Context) (*quic.ReceiveStream, error) {
 	select {
 	case str, ok := <-s.incomingUni:
-		if !ok {
-			return nil, context.Canceled
+		if !ok || str == nil {
+			return nil, s.closedErr()
 		}
 		return str, nil
 	case <-s.closedCh:
-		return nil, s.ClosedInfo().Err
+		return nil, s.closedErr()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -190,12 +197,12 @@ func (s *Session) AcceptUniStream(ctx context.Context) (*quic.ReceiveStream, err
 func (s *Session) AcceptBidiStream(ctx context.Context) (*quic.Stream, error) {
 	select {
 	case str, ok := <-s.incomingBidi:
-		if !ok {
-			return nil, context.Canceled
+		if !ok || str == nil {
+			return nil, s.closedErr()
 		}
 		return str, nil
 	case <-s.closedCh:
-		return nil, s.ClosedInfo().Err
+		return nil, s.closedErr()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

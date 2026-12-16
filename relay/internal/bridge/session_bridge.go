@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 
@@ -15,8 +16,10 @@ import (
 )
 
 const (
-	outDatagramQueueCap = 64
-	outStreamQueueCap   = 64
+	outDatagramQueueCap    = 64
+	outHighCtrlQueueCap    = 128
+	outStreamFrameQueueCap = 256
+	maxOutboundStreamBytes = 2 << 20 // 2 MiB per outbound stream before aborting cleanly
 )
 
 // SessionBridge multiplexes a single wtclient.Session over RBXWT v1 frames.
@@ -28,10 +31,13 @@ type SessionBridge struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	dgramOut chan []byte
-	ctrlOut  chan protocol.Frame
-	termCh   chan protocol.Frame
-	sinkMu   sync.Mutex
+	dgramOut    chan []byte
+	highCtrlOut chan protocol.Frame
+	streamOut   chan protocol.Frame
+	termCh      chan protocol.Frame
+	sinkMu      sync.Mutex
+
+	loggedDgramTooLarge atomic.Bool
 
 	mu         sync.Mutex
 	outStreams map[uint32]*outboundStream
@@ -44,40 +50,141 @@ type SessionBridge struct {
 }
 
 type outboundStream struct {
-	id        uint32
-	bidi      bool
-	dataCh    chan []byte
-	finOnce   sync.Once
-	finCh     chan struct{}
-	abortOnce sync.Once
-	abortCode atomic.Uint32
-	aborted   atomic.Bool
+	id   uint32
+	bidi bool
 
-	// populated asynchronously on open
+	mu          sync.Mutex
+	chunks      [][]byte
+	queuedBytes int
+	fin         bool
+	aborted     bool
+	abortCode   uint32
+	closed      bool
+	notify      chan struct{}
+
+	// populated only inside pumpOutboundWrite or before publishing
 	sendStr *quic.SendStream
 	bidiStr *quic.Stream
+}
+
+func (os *outboundStream) signal() {
+	select {
+	case os.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (os *outboundStream) pushData(payload []byte) (ok bool, overflow bool) {
+	os.mu.Lock()
+	if os.aborted || os.closed || os.fin {
+		os.mu.Unlock()
+		return false, false
+	}
+	if os.queuedBytes+len(payload) > maxOutboundStreamBytes {
+		os.aborted = true
+		os.abortCode = 0
+		for i := range os.chunks {
+			os.chunks[i] = nil
+		}
+		os.chunks = nil
+		os.queuedBytes = 0
+		os.mu.Unlock()
+		os.signal()
+		return false, true
+	}
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	os.chunks = append(os.chunks, cp)
+	os.queuedBytes += len(cp)
+	os.mu.Unlock()
+	os.signal()
+	return true, false
+}
+
+func (os *outboundStream) markFin() {
+	os.mu.Lock()
+	if !os.closed && !os.fin {
+		os.fin = true
+	}
+	os.mu.Unlock()
+	os.signal()
+}
+
+func (os *outboundStream) markAbort(code uint32) {
+	os.mu.Lock()
+	if !os.closed && !os.aborted {
+		os.aborted = true
+		os.abortCode = code
+		for i := range os.chunks {
+			os.chunks[i] = nil
+		}
+		os.chunks = nil
+		os.queuedBytes = 0
+	}
+	os.mu.Unlock()
+	os.signal()
+}
+
+func (os *outboundStream) markClosed() {
+	os.mu.Lock()
+	os.closed = true
+	for i := range os.chunks {
+		os.chunks[i] = nil
+	}
+	os.chunks = nil
+	os.queuedBytes = 0
+	os.mu.Unlock()
+}
+
+func (os *outboundStream) isAborted() (bool, uint32) {
+	os.mu.Lock()
+	defer os.mu.Unlock()
+	return os.aborted, os.abortCode
+}
+
+func (os *outboundStream) popNext() (data []byte, fin bool, aborted bool, abortCode uint32, hasWork bool) {
+	os.mu.Lock()
+	defer os.mu.Unlock()
+	if os.aborted {
+		return nil, false, true, os.abortCode, true
+	}
+	if len(os.chunks) > 0 {
+		data = os.chunks[0]
+		os.chunks[0] = nil
+		os.chunks = os.chunks[1:]
+		if len(os.chunks) == 0 {
+			os.chunks = nil
+		}
+		os.queuedBytes -= len(data)
+		return data, false, false, 0, true
+	}
+	if os.fin {
+		return nil, true, false, 0, true
+	}
+	return nil, false, false, 0, false
 }
 
 // NewSessionBridge creates and starts bridging sess to sink.
 // The caller must wait on Done() while feeding HandleClientFrame.
 func NewSessionBridge(sess *wtclient.Session, maxStreams int, sink func(protocol.Frame) error) *SessionBridge {
 	if maxStreams <= 0 {
-		maxStreams = 256
+		maxStreams = 1024
 	}
 	ctx, cancel := context.WithCancel(sess.Context())
 	b := &SessionBridge{
-		sess:       sess,
-		maxStreams: maxStreams,
-		sink:       sink,
-		ctx:        ctx,
-		cancel:     cancel,
-		dgramOut:   make(chan []byte, outDatagramQueueCap),
-		ctrlOut:    make(chan protocol.Frame, 256),
-		termCh:     make(chan protocol.Frame, 1),
-		outStreams: make(map[uint32]*outboundStream),
-		inUni:      make(map[uint32]*quic.ReceiveStream),
-		inBidi:     make(map[uint32]*quic.Stream),
-		doneCh:     make(chan struct{}),
+		sess:        sess,
+		maxStreams:  maxStreams,
+		sink:        sink,
+		ctx:         ctx,
+		cancel:      cancel,
+		dgramOut:    make(chan []byte, outDatagramQueueCap),
+		highCtrlOut: make(chan protocol.Frame, outHighCtrlQueueCap),
+		streamOut:   make(chan protocol.Frame, outStreamFrameQueueCap),
+		termCh:      make(chan protocol.Frame, 1),
+		outStreams:  make(map[uint32]*outboundStream),
+		inUni:       make(map[uint32]*quic.ReceiveStream),
+		inBidi:      make(map[uint32]*quic.Stream),
+		doneCh:      make(chan struct{}),
 	}
 	// Server-initiated stream IDs are odd (1, 3, 5, ...).
 	b.nextSrvID.Store(1)
@@ -108,57 +215,126 @@ func (b *SessionBridge) run() {
 	var wg sync.WaitGroup
 	wg.Add(5)
 
-	// 1. Writer pump: drains control/stream frames and bounded datagrams sequentially.
+	// 1. Writer pump: prioritizes high-priority control frames (Pong, StopSending),
+	//    fairly interleaves datagrams and reliable stream frames, then drains on close.
 	go func() {
 		defer wg.Done()
-		flushCtrl := func() bool {
+		flushHighAndStream := func() bool {
 			for {
 				select {
-				case f := <-b.ctrlOut:
+				case f := <-b.highCtrlOut:
 					if err := b.writeSink(f); err != nil {
 						return false
 					}
+					continue
+				default:
+				}
+				select {
+				case f := <-b.streamOut:
+					if err := b.writeSink(f); err != nil {
+						return false
+					}
+					continue
 				default:
 					return true
 				}
 			}
 		}
+
+		dgramBurst := 0
 		for {
-			// Prioritize control/stream frames over droppable datagrams, then terminal frame.
-			select {
-			case <-b.ctx.Done():
+			if b.ctx.Err() != nil {
 				return
-			case f := <-b.ctrlOut:
+			}
+
+			// Always drain high-priority control frames first.
+			select {
+			case f := <-b.highCtrlOut:
 				if err := b.writeSink(f); err != nil {
 					b.cancel()
 					return
 				}
+				continue
 			default:
+			}
+
+			// Fairly interleave datagrams and reliable stream frames (2:1 bias to datagrams).
+			if dgramBurst < 2 {
 				select {
-				case <-b.ctx.Done():
-					return
-				case f := <-b.ctrlOut:
-					if err := b.writeSink(f); err != nil {
-						b.cancel()
-						return
-					}
 				case d := <-b.dgramOut:
+					dgramBurst++
 					if err := b.writeSink(protocol.Frame{Type: protocol.FrameDatagram, StreamID: 0, Payload: d}); err != nil {
 						b.cancel()
 						return
 					}
-				case tf := <-b.termCh:
-					if flushCtrl() {
-						_ = b.writeSink(tf)
+					continue
+				default:
+				}
+				select {
+				case f := <-b.streamOut:
+					dgramBurst = 0
+					if err := b.writeSink(f); err != nil {
+						b.cancel()
+						return
 					}
+					continue
+				default:
+				}
+			} else {
+				select {
+				case f := <-b.streamOut:
+					dgramBurst = 0
+					if err := b.writeSink(f); err != nil {
+						b.cancel()
+						return
+					}
+					continue
+				default:
+				}
+				dgramBurst = 0
+				select {
+				case d := <-b.dgramOut:
+					dgramBurst = 1
+					if err := b.writeSink(protocol.Frame{Type: protocol.FrameDatagram, StreamID: 0, Payload: d}); err != nil {
+						b.cancel()
+						return
+					}
+					continue
+				default:
+				}
+			}
+
+			select {
+			case <-b.ctx.Done():
+				return
+			case f := <-b.highCtrlOut:
+				if err := b.writeSink(f); err != nil {
 					b.cancel()
 					return
 				}
+			case d := <-b.dgramOut:
+				dgramBurst++
+				if err := b.writeSink(protocol.Frame{Type: protocol.FrameDatagram, StreamID: 0, Payload: d}); err != nil {
+					b.cancel()
+					return
+				}
+			case f := <-b.streamOut:
+				dgramBurst = 0
+				if err := b.writeSink(f); err != nil {
+					b.cancel()
+					return
+				}
+			case tf := <-b.termCh:
+				if flushHighAndStream() {
+					_ = b.writeSink(tf)
+				}
+				b.cancel()
+				return
 			}
 		}
 	}()
 
-	// 2. Upstream datagram receiver -> bounded drop-on-congestion queue.
+	// 2. Upstream datagram receiver -> bounded drop-oldest-on-congestion queue.
 	go func() {
 		defer wg.Done()
 		for {
@@ -169,7 +345,7 @@ func (b *SessionBridge) run() {
 			select {
 			case b.dgramOut <- d:
 			default:
-				// Drop oldest packet or incoming packet when congested to avoid TCP lag buildup.
+				// Drop oldest packet when congested to avoid TCP lag buildup.
 				select {
 				case <-b.dgramOut:
 				default:
@@ -187,7 +363,7 @@ func (b *SessionBridge) run() {
 		defer wg.Done()
 		for {
 			str, err := b.sess.AcceptUniStream(b.ctx)
-			if err != nil {
+			if err != nil || str == nil {
 				return
 			}
 			id := b.allocServerStreamID()
@@ -200,7 +376,7 @@ func (b *SessionBridge) run() {
 			b.inUni[id] = str
 			b.mu.Unlock()
 
-			b.enqueueCtrl(protocol.Frame{
+			b.enqueueStream(protocol.Frame{
 				Type:     protocol.FrameStreamOpen,
 				StreamID: id,
 				Payload:  []byte{protocol.StreamKindUni},
@@ -218,7 +394,7 @@ func (b *SessionBridge) run() {
 		defer wg.Done()
 		for {
 			str, err := b.sess.AcceptBidiStream(b.ctx)
-			if err != nil {
+			if err != nil || str == nil {
 				return
 			}
 			id := b.allocServerStreamID()
@@ -226,8 +402,7 @@ func (b *SessionBridge) run() {
 				id:      id,
 				bidi:    true,
 				bidiStr: str,
-				dataCh:  make(chan []byte, outStreamQueueCap),
-				finCh:   make(chan struct{}),
+				notify:  make(chan struct{}, 1),
 			}
 			b.mu.Lock()
 			if len(b.inUni)+len(b.inBidi)+len(b.outStreams) >= b.maxStreams {
@@ -240,7 +415,7 @@ func (b *SessionBridge) run() {
 			b.outStreams[id] = os
 			b.mu.Unlock()
 
-			b.enqueueCtrl(protocol.Frame{
+			b.enqueueStream(protocol.Frame{
 				Type:     protocol.FrameStreamOpen,
 				StreamID: id,
 				Payload:  []byte{protocol.StreamKindBidi},
@@ -294,9 +469,23 @@ func (b *SessionBridge) allocServerStreamID() uint32 {
 	}
 }
 
-func (b *SessionBridge) enqueueCtrl(f protocol.Frame) {
+func (b *SessionBridge) enqueueHighCtrl(f protocol.Frame) {
 	select {
-	case b.ctrlOut <- f:
+	case b.highCtrlOut <- f:
+	case <-b.ctx.Done():
+	}
+}
+
+func (b *SessionBridge) enqueueHighCtrlNonBlocking(f protocol.Frame) {
+	select {
+	case b.highCtrlOut <- f:
+	default:
+	}
+}
+
+func (b *SessionBridge) enqueueStream(f protocol.Frame) {
+	select {
+	case b.streamOut <- f:
 	case <-b.ctx.Done():
 	}
 }
@@ -309,7 +498,7 @@ func (b *SessionBridge) pumpIncomingRead(id uint32, r io.Reader, onDone func()) 
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
-			b.enqueueCtrl(protocol.Frame{
+			b.enqueueStream(protocol.Frame{
 				Type:     protocol.FrameStreamData,
 				StreamID: id,
 				Payload:  chunk,
@@ -317,7 +506,7 @@ func (b *SessionBridge) pumpIncomingRead(id uint32, r io.Reader, onDone func()) 
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				b.enqueueCtrl(protocol.Frame{
+				b.enqueueStream(protocol.Frame{
 					Type:     protocol.FrameStreamFin,
 					StreamID: id,
 				})
@@ -328,7 +517,7 @@ func (b *SessionBridge) pumpIncomingRead(id uint32, r io.Reader, onDone func()) 
 			if errors.As(err, &se) {
 				code = uint32(se.ErrorCode)
 			}
-			b.enqueueCtrl(protocol.Frame{
+			b.enqueueStream(protocol.Frame{
 				Type:     protocol.FrameStreamReset,
 				StreamID: id,
 				Payload:  protocol.EncodeUint32(code),
@@ -340,6 +529,7 @@ func (b *SessionBridge) pumpIncomingRead(id uint32, r io.Reader, onDone func()) 
 
 func (b *SessionBridge) pumpOutboundWrite(os *outboundStream, alreadyOpen bool) {
 	defer func() {
+		os.markClosed()
 		b.mu.Lock()
 		delete(b.outStreams, os.id)
 		b.mu.Unlock()
@@ -348,10 +538,13 @@ func (b *SessionBridge) pumpOutboundWrite(os *outboundStream, alreadyOpen bool) 
 	var w io.WriteCloser
 	var cancelW func(quic.StreamErrorCode)
 	if !alreadyOpen {
+		if aborted, _ := os.isAborted(); aborted {
+			return
+		}
 		if os.bidi {
 			str, err := b.sess.OpenBidiStream(b.ctx)
 			if err != nil {
-				b.enqueueCtrl(protocol.Frame{
+				b.enqueueHighCtrl(protocol.Frame{
 					Type:     protocol.FrameStreamStopSending,
 					StreamID: os.id,
 					Payload:  protocol.EncodeUint32(0),
@@ -372,7 +565,7 @@ func (b *SessionBridge) pumpOutboundWrite(os *outboundStream, alreadyOpen bool) 
 		} else {
 			str, err := b.sess.OpenUniStream(b.ctx)
 			if err != nil {
-				b.enqueueCtrl(protocol.Frame{
+				b.enqueueHighCtrl(protocol.Frame{
 					Type:     protocol.FrameStreamStopSending,
 					StreamID: os.id,
 					Payload:  protocol.EncodeUint32(0),
@@ -398,7 +591,7 @@ func (b *SessionBridge) pumpOutboundWrite(os *outboundStream, alreadyOpen bool) 
 			if errors.As(err, &se) {
 				code = uint32(se.ErrorCode)
 			}
-			b.enqueueCtrl(protocol.Frame{
+			b.enqueueHighCtrl(protocol.Frame{
 				Type:     protocol.FrameStreamStopSending,
 				StreamID: os.id,
 				Payload:  protocol.EncodeUint32(code),
@@ -409,35 +602,33 @@ func (b *SessionBridge) pumpOutboundWrite(os *outboundStream, alreadyOpen bool) 
 	}
 
 	for {
-		if os.aborted.Load() {
-			cancelW(quic.StreamErrorCode(os.abortCode.Load()))
+		data, fin, aborted, abortCode, hasWork := os.popNext()
+		if !hasWork {
+			if b.ctx.Err() != nil {
+				cancelW(0)
+				return
+			}
+			select {
+			case <-b.ctx.Done():
+				cancelW(0)
+				return
+			case <-os.notify:
+				continue
+			}
+		}
+		if aborted {
+			cancelW(quic.StreamErrorCode(abortCode))
 			return
 		}
-		select {
-		case <-b.ctx.Done():
-			cancelW(0)
-			return
-		case data := <-os.dataCh:
+		if data != nil {
 			if !writeChunk(data) {
 				return
 			}
-		case <-os.finCh:
-			// Drain any queued data frames sent before FIN.
-			for {
-				select {
-				case data := <-os.dataCh:
-					if !writeChunk(data) {
-						return
-					}
-				default:
-					if os.aborted.Load() {
-						cancelW(quic.StreamErrorCode(os.abortCode.Load()))
-						return
-					}
-					_ = w.Close()
-					return
-				}
-			}
+			continue
+		}
+		if fin {
+			_ = w.Close()
+			return
 		}
 	}
 }
@@ -446,7 +637,7 @@ func (b *SessionBridge) pumpOutboundWrite(os *outboundStream, alreadyOpen bool) 
 func (b *SessionBridge) HandleClientFrame(f protocol.Frame) error {
 	switch f.Type {
 	case protocol.FramePing:
-		b.enqueueCtrl(protocol.Frame{
+		b.enqueueHighCtrlNonBlocking(protocol.Frame{
 			Type:     protocol.FramePong,
 			StreamID: 0,
 			Payload:  f.Payload,
@@ -455,7 +646,15 @@ func (b *SessionBridge) HandleClientFrame(f protocol.Frame) error {
 
 	case protocol.FrameDatagram:
 		// Best-effort unreliable datagram send; ignore transient drops.
-		_ = b.sess.SendDatagram(f.Payload)
+		if err := b.sess.SendDatagram(f.Payload); err != nil {
+			var dtle *quic.DatagramTooLargeError
+			if errors.As(err, &dtle) && b.loggedDgramTooLarge.CompareAndSwap(false, true) {
+				slog.Warn("upstream QUIC dropped oversized datagram",
+					"payloadLen", len(f.Payload),
+					"maxPayloadSize", dtle.MaxDatagramPayloadSize,
+				)
+			}
+		}
 		return nil
 
 	case protocol.FrameClose:
@@ -476,8 +675,7 @@ func (b *SessionBridge) HandleClientFrame(f protocol.Frame) error {
 		os := &outboundStream{
 			id:     f.StreamID,
 			bidi:   kind == protocol.StreamKindBidi,
-			dataCh: make(chan []byte, outStreamQueueCap),
-			finCh:  make(chan struct{}),
+			notify: make(chan struct{}, 1),
 		}
 		b.mu.Lock()
 		if _, exists := b.outStreams[f.StreamID]; exists {
@@ -486,7 +684,7 @@ func (b *SessionBridge) HandleClientFrame(f protocol.Frame) error {
 		}
 		if len(b.inUni)+len(b.inBidi)+len(b.outStreams) >= b.maxStreams {
 			b.mu.Unlock()
-			b.enqueueCtrl(protocol.Frame{
+			b.enqueueHighCtrlNonBlocking(protocol.Frame{
 				Type:     protocol.FrameStreamStopSending,
 				StreamID: f.StreamID,
 				Payload:  protocol.EncodeUint32(0),
@@ -502,14 +700,15 @@ func (b *SessionBridge) HandleClientFrame(f protocol.Frame) error {
 		b.mu.Lock()
 		os := b.outStreams[f.StreamID]
 		b.mu.Unlock()
-		if os == nil || os.aborted.Load() {
+		if os == nil {
 			return nil
 		}
-		cp := make([]byte, len(f.Payload))
-		copy(cp, f.Payload)
-		select {
-		case os.dataCh <- cp:
-		case <-b.ctx.Done():
+		if _, overflow := os.pushData(f.Payload); overflow {
+			b.enqueueHighCtrlNonBlocking(protocol.Frame{
+				Type:     protocol.FrameStreamStopSending,
+				StreamID: f.StreamID,
+				Payload:  protocol.EncodeUint32(0),
+			})
 		}
 		return nil
 
@@ -518,7 +717,7 @@ func (b *SessionBridge) HandleClientFrame(f protocol.Frame) error {
 		os := b.outStreams[f.StreamID]
 		b.mu.Unlock()
 		if os != nil {
-			os.finOnce.Do(func() { close(os.finCh) })
+			os.markFin()
 		}
 		return nil
 
@@ -528,9 +727,7 @@ func (b *SessionBridge) HandleClientFrame(f protocol.Frame) error {
 		os := b.outStreams[f.StreamID]
 		b.mu.Unlock()
 		if os != nil {
-			os.abortCode.Store(code)
-			os.aborted.Store(true)
-			os.finOnce.Do(func() { close(os.finCh) })
+			os.markAbort(code)
 		}
 		return nil
 

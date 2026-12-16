@@ -5,7 +5,9 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +51,11 @@ func NewHandler(cfg *config.Config, resolver guard.Resolver) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("recovered panic in relay handler", "panic", rec, "path", r.URL.Path, "stack", string(debug.Stack()))
+		}
+	}()
 	// Skip CORS wrapper for WebSocket upgrade requests to avoid interfering with hijacking.
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		h.mux.ServeHTTP(w, r)

@@ -228,6 +228,199 @@ async function runParseAndWorkerHookChecks() {
   }, /Refusing untrusted engine script/);
 }
 
+async function runStabilityRegressionChecks() {
+  console.log("[2.5/4] Checking datagram writer survival, incoming cap, stream cleanup, and HTTP coalescing...");
+
+  const FRAME_OPEN = 0x01;
+  const FRAME_OPEN_OK = 0x02;
+  const FRAME_CLOSE = 0x04;
+  const FRAME_DATAGRAM = 0x10;
+  const FRAME_STREAM_OPEN = 0x20;
+  const FRAME_STREAM_STOP_SENDING = 0x24;
+
+  function makeRawFrame(type, streamId, payload) {
+    const p = payload ? Buffer.from(payload) : Buffer.alloc(0);
+    const buf = Buffer.alloc(5 + p.length);
+    buf[0] = type;
+    buf.writeUInt32BE(streamId >>> 0, 1);
+    if (p.length > 0) p.copy(buf, 5);
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  }
+
+  let wsInstance = null;
+  const sentFrames = [];
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 0;
+      this.bufferedAmount = 0;
+      this.binaryType = "blob";
+      wsInstance = this;
+      setTimeout(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      }, 2);
+    }
+    send(raw) {
+      const u8 = new Uint8Array(raw);
+      const type = u8[0];
+      const streamId = ((u8[1] << 24) | (u8[2] << 16) | (u8[3] << 8) | u8[4]) >>> 0;
+      const payload = u8.slice(5);
+      if (type === FRAME_OPEN) {
+        setTimeout(() => {
+          this.onmessage?.({
+            data: makeRawFrame(FRAME_OPEN_OK, 0, JSON.stringify({ maxDatagramSize: 1140 }))
+          });
+        }, 2);
+        return;
+      }
+      sentFrames.push({ type, streamId, payload });
+      if (type === FRAME_CLOSE) {
+        this.readyState = 3;
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const { scope } = createMockScope({ WebSocket: FakeWebSocket });
+  evalShimInScope(scope, {
+    enabled: true,
+    relayUrl: "https://relay.example.com",
+    authToken: "",
+    transportMode: "ws",
+    interceptMode: "roblox"
+  });
+
+  const wt = new scope.WebTransport("https://mock.qdmux.roblox.com:60451/wt");
+  await wt.ready;
+
+  // 1. Cached datagramWriter survives congestion spikes & oversized datagrams (never transitions to errored)
+  const cachedWriter = wt.datagrams.writable.getWriter();
+  wsInstance.bufferedAmount = 300000; // > CONGESTION_BYTES_LIMIT (262144)
+  for (let i = 0; i < 5; i++) {
+    await cachedWriter.write(new Uint8Array([1, 2, i]));
+  }
+  await cachedWriter.write(new Uint8Array(wt.datagrams.maxDatagramSize + 100));
+
+  let stats = await wt.getStats();
+  assert.ok(stats.datagrams.lostOutgoing >= 6, `Expected lostOutgoing >= 6, got ${stats.datagrams.lostOutgoing}`);
+
+  // Drain congestion and reuse THE EXACT SAME cachedWriter
+  wsInstance.bufferedAmount = 0;
+  await cachedWriter.write(new Uint8Array([9, 8, 7]));
+  const transmittedDgrams = sentFrames.filter((f) => f.type === FRAME_DATAGRAM);
+  assert.equal(transmittedDgrams.length, 1, "Cached writer must still send after transient congestion/oversize drop");
+  assert.deepEqual([...transmittedDgrams[0].payload], [9, 8, 7]);
+
+  // 2. Incoming datagram queue cap drops excess frames when unconsumed
+  const dgramPkt = makeRawFrame(FRAME_DATAGRAM, 0, [42, 43, 44]);
+  for (let i = 0; i < 150; i++) {
+    wsInstance.onmessage({ data: dgramPkt });
+  }
+  stats = await wt.getStats();
+  assert.ok(stats.datagrams.droppedIncoming > 0, `Expected droppedIncoming > 0, got ${stats.datagrams.droppedIncoming}`);
+
+  // 3. _outStreams cleans up after close(), abort(), and STOP_SENDING
+  for (let i = 0; i < 10; i++) {
+    const s = await wt.createUnidirectionalStream();
+    const w = s.getWriter();
+    await w.write(new Uint8Array([i]));
+    await w.close();
+  }
+  for (let i = 0; i < 5; i++) {
+    const s = await wt.createUnidirectionalStream();
+    const w = s.getWriter();
+    await w.abort();
+  }
+  for (let i = 0; i < 5; i++) {
+    const s = await wt.createUnidirectionalStream();
+    const w = s.getWriter();
+    const openFrame = sentFrames.filter((f) => f.type === FRAME_STREAM_OPEN).at(-1);
+    const closedPromise = assert.rejects(w.closed, /Stream stopped by peer/);
+    const codeBuf = Buffer.alloc(4);
+    codeBuf.writeUInt32BE(77, 0);
+    wsInstance.onmessage({ data: makeRawFrame(FRAME_STREAM_STOP_SENDING, openFrame.streamId, codeBuf) });
+    await closedPromise;
+  }
+  assert.equal(wt._outStreams.size, 0, `Expected _outStreams.size === 0, got ${wt._outStreams.size}`);
+  wt.close({ closeCode: 0, reason: "" });
+
+  // 4. HttpLink single-in-flight coalescing under burst
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let upPosts = 0;
+  const mockFetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes("/v1/wt/http/open")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ sessionId: "coalesce-sid-1", maxDatagramSize: 1140 })
+      };
+    }
+    if (u.includes("/v1/wt/http/down")) {
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: () =>
+              new Promise((resolve) => {
+                if (opts?.signal?.aborted) {
+                  resolve({ done: true });
+                  return;
+                }
+                opts?.signal?.addEventListener("abort", () => resolve({ done: true }), { once: true });
+              })
+          })
+        }
+      };
+    }
+    if (u.includes("/v1/wt/http/up")) {
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      upPosts++;
+      await new Promise((r) => setTimeout(r, 40));
+      inFlight--;
+      return { ok: true, status: 204 };
+    }
+    if (u.includes("/v1/wt/http/close")) {
+      return { ok: true, status: 204 };
+    }
+    throw new Error("Unexpected mockFetch URL: " + u);
+  };
+
+  const { scope: httpScope } = createMockScope({ fetch: mockFetch });
+  evalShimInScope(httpScope, {
+    enabled: true,
+    relayUrl: "https://relay.example.com",
+    authToken: "",
+    transportMode: "http",
+    interceptMode: "roblox"
+  });
+  const wtHttp = new httpScope.WebTransport("https://mock.qdmux.roblox.com:60451/wt");
+  await wtHttp.ready;
+  const httpWriter = wtHttp.datagrams.writable.getWriter();
+  for (let i = 0; i < 25; i++) {
+    await httpWriter.write(new Uint8Array([i, i + 1]));
+    if (i % 5 === 0) {
+      await new Promise((r) => setTimeout(r, 1));
+    }
+  }
+  const waitStart = Date.now();
+  while (Date.now() - waitStart < 1000) {
+    if (upPosts >= 1 && inFlight === 0 && wtHttp._link.queuedBytes === 0) {
+      await new Promise((r) => setTimeout(r, 20));
+      if (inFlight === 0 && wtHttp._link.queuedBytes === 0) break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  wtHttp.close({ closeCode: 0, reason: "" });
+  assert.equal(maxConcurrent, 1, `Expected maxConcurrent HTTP /up POSTs === 1, got ${maxConcurrent}`);
+  assert.ok(upPosts >= 1 && upPosts <= 4, `Expected coalesced /up POSTs in [1..4], got ${upPosts}`);
+}
+
 async function runLiveE2EChecks() {
   const relayUrl = process.env.E2E_RELAY_URL;
   const wtUrl = process.env.E2E_WT_URL;
@@ -349,6 +542,7 @@ async function runLiveE2EChecks() {
 try {
   await runStaticChecks();
   await runParseAndWorkerHookChecks();
+  await runStabilityRegressionChecks();
   await runLiveE2EChecks();
   console.log("SUCCESS: All extension checks passed.");
   process.exit(0);

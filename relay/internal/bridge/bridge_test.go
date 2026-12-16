@@ -358,3 +358,131 @@ func TestPureHTTPSFallbackEndToEnd(t *testing.T) {
 		t.Fatalf("expected close capsule (true, 256, RBX1:deadbeef), got (%v, %d, %q)", gotCap, code, reason)
 	}
 }
+
+func TestWebSocketRelay_NoDeadlockOrStarvationUnderBurst(t *testing.T) {
+	const secret = "burst-secret-789"
+	ts, mockWT := newTestServer(t, secret)
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/wt"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	conn.SetReadLimit(protocol.MaxFramePayload + protocol.HeaderSize)
+	defer conn.CloseNow()
+
+	sendFrame := func(f protocol.Frame) {
+		b, eerr := f.EncodeRaw()
+		if eerr != nil {
+			t.Fatalf("EncodeRaw: %v", eerr)
+		}
+		if werr := conn.Write(ctx, websocket.MessageBinary, b); werr != nil {
+			t.Fatalf("conn.Write: %v", werr)
+		}
+	}
+	readFrame := func() protocol.Frame {
+		_, b, rerr := conn.Read(ctx)
+		if rerr != nil {
+			t.Fatalf("conn.Read: %v", rerr)
+		}
+		f, derr := protocol.DecodeRaw(b)
+		if derr != nil {
+			t.Fatalf("DecodeRaw: %v", derr)
+		}
+		return f
+	}
+
+	openFrame, _ := protocol.JSONFrame(protocol.FrameOpen, 0, protocol.OpenRequest{
+		URL:                     fmt.Sprintf("https://mock.qdmux.roblox.com:%d/wt", mockWT.Port),
+		Origin:                  "https://play.roblox.com",
+		Token:                   secret,
+		ServerCertificateHashes: []string{mockWT.CertHashB64},
+	})
+	sendFrame(openFrame)
+	if okF := readFrame(); okF.Type != protocol.FrameOpenOK {
+		t.Fatalf("expected FrameOpenOK, got 0x%02x: %s", okF.Type, string(okF.Payload))
+	}
+
+	type readSummary struct {
+		pongs      int
+		dgrams     int
+		bidiBytes  int
+		bidiClosed bool
+		err        error
+	}
+	doneCh := make(chan readSummary, 1)
+	chunk16K := bytes.Repeat([]byte("R"), 16*1024)
+	wantBidiBytes := 100 * len(chunk16K)
+
+	go func() {
+		var sum readSummary
+		for !(sum.pongs >= 5 && sum.dgrams >= 1 && sum.bidiClosed && sum.bidiBytes == wantBidiBytes) {
+			_, b, rerr := conn.Read(ctx)
+			if rerr != nil {
+				sum.err = rerr
+				doneCh <- sum
+				return
+			}
+			f, derr := protocol.DecodeRaw(b)
+			if derr != nil {
+				sum.err = derr
+				doneCh <- sum
+				return
+			}
+			switch f.Type {
+			case protocol.FramePong:
+				sum.pongs++
+			case protocol.FrameDatagram:
+				sum.dgrams++
+			case protocol.FrameStreamData:
+				if f.StreamID == 2 {
+					sum.bidiBytes += len(f.Payload)
+				}
+			case protocol.FrameStreamFin, protocol.FrameStreamReset:
+				if f.StreamID == 2 {
+					sum.bidiClosed = true
+				}
+			}
+		}
+		doneCh <- sum
+	}()
+
+	// Stream 0: reset mid-burst while still sending trailing StreamData frames
+	// (would deadlock HandleClientFrame if outbound queue blocked on closed/slow stream).
+	sendFrame(protocol.Frame{Type: protocol.FrameStreamOpen, StreamID: 0, Payload: []byte{protocol.StreamKindUni}})
+	for i := 0; i < 10; i++ {
+		sendFrame(protocol.Frame{Type: protocol.FrameStreamData, StreamID: 0, Payload: chunk16K})
+	}
+	sendFrame(protocol.Frame{Type: protocol.FrameStreamReset, StreamID: 0, Payload: protocol.EncodeUint32(1)})
+	for i := 0; i < 40; i++ {
+		sendFrame(protocol.Frame{Type: protocol.FrameStreamData, StreamID: 0, Payload: chunk16K})
+	}
+
+	// Stream 2: burst 100 x 16 KiB bidi echo frames interleaved with Pings & Datagrams.
+	sendFrame(protocol.Frame{Type: protocol.FrameStreamOpen, StreamID: 2, Payload: []byte{protocol.StreamKindBidi}})
+	for i := 0; i < 100; i++ {
+		sendFrame(protocol.Frame{Type: protocol.FrameStreamData, StreamID: 2, Payload: chunk16K})
+		if i%20 == 0 {
+			sendFrame(protocol.Frame{Type: protocol.FramePing, Payload: []byte{0, 0, 0, 0, 0, 0, 0, byte(i)}})
+		}
+		if i%5 == 0 {
+			sendFrame(protocol.Frame{Type: protocol.FrameDatagram, Payload: []byte(fmt.Sprintf("dg-%d", i))})
+		}
+	}
+	sendFrame(protocol.Frame{Type: protocol.FrameStreamFin, StreamID: 2})
+
+	select {
+	case sum := <-doneCh:
+		if sum.err != nil {
+			t.Fatalf("reader failed: %v (partial=%+v)", sum.err, sum)
+		}
+		if sum.pongs < 5 || sum.dgrams < 1 || !sum.bidiClosed || sum.bidiBytes != wantBidiBytes {
+			t.Fatalf("incomplete burst result: %+v", sum)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for burst completion: %v", ctx.Err())
+	}
+}

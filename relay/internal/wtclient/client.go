@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -81,8 +80,12 @@ func Dial(ctx context.Context, opts DialOptions) (*Session, error) {
 		HandshakeIdleTimeout:             10 * time.Second,
 		MaxIdleTimeout:                   idleTimeout,
 		KeepAlivePeriod:                  15 * time.Second,
-		MaxIncomingStreams:               256,
-		MaxIncomingUniStreams:            256,
+		MaxIncomingStreams:               1024,
+		MaxIncomingUniStreams:            1024,
+		InitialStreamReceiveWindow:       1 << 20,
+		MaxStreamReceiveWindow:           6 << 20,
+		InitialConnectionReceiveWindow:   2 << 20,
+		MaxConnectionReceiveWindow:       16 << 20,
 	}
 
 	qconn, err := quic.DialAddr(ctx, dialTarget, tlsCfg, quicCfg)
@@ -238,30 +241,7 @@ func startStreamDispatchers(
 	incomingUni chan<- *quic.ReceiveStream,
 	incomingBidi chan<- *quic.Stream,
 ) {
-	var uniMu sync.Mutex
-	uniClosed := false
-	closeUni := func() {
-		uniMu.Lock()
-		defer uniMu.Unlock()
-		if !uniClosed {
-			uniClosed = true
-			close(incomingUni)
-		}
-	}
-
-	var bidiMu sync.Mutex
-	bidiClosed := false
-	closeBidi := func() {
-		bidiMu.Lock()
-		defer bidiMu.Unlock()
-		if !bidiClosed {
-			bidiClosed = true
-			close(incomingBidi)
-		}
-	}
-
 	go func() {
-		defer closeUni()
 		for {
 			str, err := qconn.AcceptUniStream(context.Background())
 			if err != nil {
@@ -295,6 +275,10 @@ func startStreamDispatchers(
 					s.CancelRead(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError))
 					return
 				}
+				if qconn.Context().Err() != nil {
+					s.CancelRead(0)
+					return
+				}
 				select {
 				case incomingUni <- s:
 				case <-qconn.Context().Done():
@@ -305,7 +289,6 @@ func startStreamDispatchers(
 	}()
 
 	go func() {
-		defer closeBidi()
 		for {
 			str, err := qconn.AcceptStream(context.Background())
 			if err != nil {
@@ -340,6 +323,11 @@ func startStreamDispatchers(
 				if id != sessID.Load() {
 					s.CancelRead(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError))
 					s.CancelWrite(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError))
+					return
+				}
+				if qconn.Context().Err() != nil {
+					s.CancelRead(0)
+					s.CancelWrite(0)
 					return
 				}
 				select {

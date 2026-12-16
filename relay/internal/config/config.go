@@ -42,7 +42,7 @@ func Default() *Config {
 		AllowPrivateIPs:        envBool("ALLOW_PRIVATE_IPS", false),
 		SkipUpstreamCertVerify: envBool("SKIP_UPSTREAM_CERT_VERIFY", false),
 		MaxSessions:            envInt("MAX_SESSIONS", 64),
-		MaxStreamsPerSession:   envInt("MAX_STREAMS_PER_SESSION", 256),
+		MaxStreamsPerSession:   envInt("MAX_STREAMS_PER_SESSION", 1024),
 		DialTimeout:            envDuration("DIAL_TIMEOUT", 15*time.Second),
 		IdleTimeout:            envDuration("IDLE_TIMEOUT", 2*time.Minute),
 		PublicURL:              strings.TrimRight(os.Getenv("RELAY_PUBLIC_URL"), "/"),
@@ -97,7 +97,7 @@ func ParseFlags(args []string) (*Config, error) {
 		cfg.MaxSessions = 64
 	}
 	if cfg.MaxStreamsPerSession <= 0 {
-		cfg.MaxStreamsPerSession = 256
+		cfg.MaxStreamsPerSession = 1024
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 15 * time.Second

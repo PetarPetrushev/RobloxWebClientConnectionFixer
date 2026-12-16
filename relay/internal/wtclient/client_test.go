@@ -173,3 +173,69 @@ func TestDial_ServerCloseCapsulePropagatesToClient(t *testing.T) {
 		t.Fatalf("unexpected close info: %+v", info)
 	}
 }
+
+func TestDial_CleanCloseNoNilStreamOrChannelPanic(t *testing.T) {
+	srv, err := wtmock.Start()
+	if err != nil {
+		t.Fatalf("wtmock.Start: %v", err)
+	}
+	defer srv.Close()
+
+	u, _ := url.Parse(fmt.Sprintf("https://mock.qdmux.roblox.com:%d/wt", srv.Port))
+
+	for i := 0; i < 10; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		sess, err := Dial(ctx, DialOptions{
+			TargetURL:               u,
+			DialAddr:                srv.Addr,
+			ServerCertificateHashes: []string{srv.CertHashB64},
+		})
+		cancel()
+		if err != nil {
+			t.Fatalf("iteration %d Dial failed: %v", i, err)
+		}
+
+		maxDG := sess.MaxDatagramSize()
+		if maxDG <= 0 || maxDG > 1150 {
+			_ = sess.CloseWithError(0, "")
+			t.Fatalf("unexpected MaxDatagramSize=%d (expected <= 1150)", maxDG)
+		}
+		if err := sess.SendDatagram(make([]byte, maxDG)); err != nil {
+			_ = sess.CloseWithError(0, "")
+			t.Fatalf("iteration %d SendDatagram(%d) failed: %v", i, maxDG, err)
+		}
+
+		uniErrCh := make(chan error, 1)
+		bidiErrCh := make(chan error, 1)
+		go func() {
+			s, aerr := sess.AcceptUniStream(context.Background())
+			if s == nil && aerr == nil {
+				uniErrCh <- fmt.Errorf("AcceptUniStream returned (nil, nil)")
+				return
+			}
+			uniErrCh <- aerr
+		}()
+		go func() {
+			s, aerr := sess.AcceptBidiStream(context.Background())
+			if s == nil && aerr == nil {
+				bidiErrCh <- fmt.Errorf("AcceptBidiStream returned (nil, nil)")
+				return
+			}
+			bidiErrCh <- aerr
+		}()
+
+		time.Sleep(5 * time.Millisecond)
+		_ = sess.CloseWithError(0, "")
+
+		for _, ch := range []chan error{uniErrCh, bidiErrCh} {
+			select {
+			case aerr := <-ch:
+				if aerr == nil {
+					t.Fatalf("iteration %d: accept returned nil error on closed session", i)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iteration %d: accept goroutine hung after CloseWithError", i)
+			}
+		}
+	}
+}

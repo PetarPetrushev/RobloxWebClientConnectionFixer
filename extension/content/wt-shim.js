@@ -40,8 +40,11 @@
 
     const STREAM_KIND_UNI = 0x00;
     const STREAM_KIND_BIDI = 0x01;
-    const MAX_STREAM_CHUNK = 32768;
-    const CONGESTION_BYTES_LIMIT = 65536;
+    const MAX_STREAM_CHUNK = 16384;
+    const CONGESTION_BYTES_LIMIT = 262144;
+    const STREAM_BACKPRESSURE_LIMIT = 524288;
+    const DGRAM_INCOMING_HWM = 64;
+    const DEFAULT_MAX_DATAGRAM_SIZE = 1140;
     const HTTP_BATCH_DELAY_MS = 2;
     const HTTP_BATCH_MAX_BYTES = 16384;
     const WS_CONNECT_TIMEOUT_MS = 8000;
@@ -257,31 +260,41 @@
       push(chunk) {
         const u8 = toUint8(chunk);
         if (u8.byteLength === 0) return [];
-        const merged = new Uint8Array(this.buf.byteLength + u8.byteLength);
-        merged.set(this.buf, 0);
-        merged.set(u8, this.buf.byteLength);
-        this.buf = merged;
+        let buf;
+        if (this.buf.byteLength === 0) {
+          buf = u8;
+        } else {
+          buf = new Uint8Array(this.buf.byteLength + u8.byteLength);
+          buf.set(this.buf, 0);
+          buf.set(u8, this.buf.byteLength);
+        }
 
         const frames = [];
         let offset = 0;
-        while (this.buf.byteLength - offset >= 4) {
+        while (buf.byteLength - offset >= 4) {
           const len =
-            ((this.buf[offset] << 24) |
-              (this.buf[offset + 1] << 16) |
-              (this.buf[offset + 2] << 8) |
-              this.buf[offset + 3]) >>>
+            ((buf[offset] << 24) |
+              (buf[offset + 1] << 16) |
+              (buf[offset + 2] << 8) |
+              buf[offset + 3]) >>>
             0;
           if (len < 5 || len > 1048576 + 5) {
             throw new Error("Invalid RBXWT HTTP stream frame length: " + len);
           }
-          if (this.buf.byteLength - offset < 4 + len) {
+          if (buf.byteLength - offset < 4 + len) {
             break;
           }
-          frames.push(decodeFrameRaw(this.buf.subarray(offset + 4, offset + 4 + len)));
+          frames.push(decodeFrameRaw(buf.subarray(offset + 4, offset + 4 + len)));
           offset += 4 + len;
         }
-        if (offset > 0) {
-          this.buf = this.buf.slice(offset);
+        if (offset === buf.byteLength) {
+          this.buf = new Uint8Array(0);
+        } else if (offset > 0) {
+          this.buf = buf.slice(offset);
+        } else if (buf === u8) {
+          this.buf = u8.slice();
+        } else {
+          this.buf = buf;
         }
         return frames;
       }
@@ -367,6 +380,10 @@
         this.kind = "ws";
       }
 
+      bufferedBytes() {
+        return this.ws ? (this.ws.bufferedAmount || 0) : 0;
+      }
+
       connect(openReq, onFrame, onUnexpectedClose) {
         const WS = scope.WebSocket || globalThis.WebSocket;
         if (typeof WS !== "function") {
@@ -426,25 +443,15 @@
             }
           };
 
-          ws.onmessage = async (ev) => {
+          const handleBytes = (bytes) => {
             try {
-              let bytes;
-              if (ev.data instanceof ArrayBuffer) {
-                bytes = new Uint8Array(ev.data);
-              } else if (ev.data instanceof Uint8Array) {
-                bytes = ev.data;
-              } else if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
-                bytes = new Uint8Array(await ev.data.arrayBuffer());
-              } else {
-                return;
-              }
               const frame = decodeFrameRaw(bytes);
               if (!settled) {
                 clearTimeout(timer);
                 if (frame.type === FRAME_OPEN_OK) {
                   settled = true;
                   handshakeSucceeded = true;
-                  let info = { maxDatagramSize: 1200 };
+                  let info = { maxDatagramSize: DEFAULT_MAX_DATAGRAM_SIZE };
                   try {
                     info = { ...info, ...JSON.parse(decoder.decode(frame.payload)) };
                   } catch {
@@ -472,6 +479,23 @@
               onFrame(frame);
             } catch (err) {
               logDebug("WS message decode error", err);
+            }
+          };
+
+          ws.onmessage = (ev) => {
+            if (ev.data instanceof ArrayBuffer) {
+              handleBytes(new Uint8Array(ev.data));
+              return;
+            }
+            if (ev.data instanceof Uint8Array) {
+              handleBytes(ev.data);
+              return;
+            }
+            if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
+              ev.data
+                .arrayBuffer()
+                .then((buf) => handleBytes(new Uint8Array(buf)))
+                .catch((err) => logDebug("WS Blob decode error", err));
             }
           };
 
@@ -503,7 +527,7 @@
 
       sendFrame(type, streamId, payload) {
         if (!this.ws || this.ws.readyState !== 1) return false;
-        if (type === FRAME_DATAGRAM && this.ws.bufferedAmount > CONGESTION_BYTES_LIMIT) {
+        if (type === FRAME_DATAGRAM && this.bufferedBytes() > CONGESTION_BYTES_LIMIT) {
           return false;
         }
         try {
@@ -541,9 +565,16 @@
         this.queue = [];
         this.queuedBytes = 0;
         this.flushTimer = null;
-        this.sendingChain = Promise.resolve();
+        this.inFlight = false;
+        this.inFlightBytes = 0;
+        this.consecutiveErrors = 0;
+        this._onUnexpectedClose = null;
         this.closed = false;
         this.kind = "http";
+      }
+
+      bufferedBytes() {
+        return this.queuedBytes + this.inFlightBytes;
       }
 
       tokenQuery(prefix) {
@@ -609,6 +640,7 @@
           throw new FakeWebTransportError(`HTTPS downstream rejected (HTTP ${downResp.status})`, "session");
         }
 
+        this._onUnexpectedClose = onUnexpectedClose;
         const reader = downResp.body.getReader();
         const acc = new FrameAccumulator();
         (async () => {
@@ -627,74 +659,15 @@
             }
           } finally {
             if (!this.closed) {
-              this.closed = true;
-              onUnexpectedClose();
+              this._triggerUnexpectedClose();
             }
           }
         })();
 
-        return { maxDatagramSize: data.maxDatagramSize || 1200 };
+        return { maxDatagramSize: data.maxDatagramSize || DEFAULT_MAX_DATAGRAM_SIZE };
       }
 
-      sendFrame(type, streamId, payload) {
-        if (this.closed || !this.sid) return false;
-        if (type === FRAME_DATAGRAM && this.queuedBytes > CONGESTION_BYTES_LIMIT) {
-          return false;
-        }
-        const encoded = encodeFrameLengthPrefixed(type, streamId, payload);
-        this.queue.push(encoded);
-        this.queuedBytes += encoded.byteLength;
-        if (this.queuedBytes >= HTTP_BATCH_MAX_BYTES) {
-          if (this.flushTimer) {
-            clearTimeout(this.flushTimer);
-            this.flushTimer = null;
-          }
-          this.flush();
-        } else if (!this.flushTimer) {
-          this.flushTimer = setTimeout(() => {
-            this.flushTimer = null;
-            this.flush();
-          }, HTTP_BATCH_DELAY_MS);
-        }
-        return true;
-      }
-
-      flush() {
-        if (this.closed || this.queue.length === 0 || !this.sid) return;
-        const chunks = this.queue;
-        const totalBytes = this.queuedBytes;
-        this.queue = [];
-        this.queuedBytes = 0;
-
-        const body = new Uint8Array(totalBytes);
-        let offset = 0;
-        for (const c of chunks) {
-          body.set(c, offset);
-          offset += c.byteLength;
-        }
-
-        const fetchFn = scope.fetch || globalThis.fetch;
-        const upUrl = `${this.relayUrl}/v1/wt/http/up?sid=${encodeURIComponent(this.sid)}${this.tokenQuery("&")}`;
-        this.sendingChain = this.sendingChain
-          .then(async () => {
-            if (this.closed) return;
-            await fetchFn(upUrl, {
-              method: "POST",
-              mode: "cors",
-              credentials: "omit",
-              headers: { "Content-Type": "text/plain" },
-              body,
-              signal: this.abortCtrl.signal
-            });
-          })
-          .catch((err) => {
-            if (!this.closed) {
-              logDebug("HTTP upstream post failed", err);
-            }
-          });
-      }
-
-      close(closeCode, reason) {
+      _triggerUnexpectedClose() {
         if (this.closed) return;
         this.closed = true;
         if (this.flushTimer) {
@@ -703,6 +676,136 @@
         }
         this.queue = [];
         this.queuedBytes = 0;
+        this.inFlightBytes = 0;
+        try {
+          this.abortCtrl.abort();
+        } catch {
+          // ignore
+        }
+        const cb = this._onUnexpectedClose;
+        this._onUnexpectedClose = null;
+        if (typeof cb === "function") {
+          cb();
+        }
+      }
+
+      sendFrame(type, streamId, payload) {
+        if (this.closed || !this.sid) return false;
+        if (type === FRAME_DATAGRAM && this.bufferedBytes() > CONGESTION_BYTES_LIMIT) {
+          return false;
+        }
+        const encoded = encodeFrameLengthPrefixed(type, streamId, payload);
+        this.queue.push(encoded);
+        this.queuedBytes += encoded.byteLength;
+        if (!this.inFlight) {
+          if (this.queuedBytes >= HTTP_BATCH_MAX_BYTES) {
+            if (this.flushTimer) {
+              clearTimeout(this.flushTimer);
+              this.flushTimer = null;
+            }
+            this._pumpUpload();
+          } else if (!this.flushTimer) {
+            this.flushTimer = setTimeout(() => {
+              this.flushTimer = null;
+              this._pumpUpload();
+            }, HTTP_BATCH_DELAY_MS);
+          }
+        }
+        return true;
+      }
+
+      async _pumpUpload() {
+        if (this.closed || this.inFlight || this.queue.length === 0 || !this.sid) return;
+        this.inFlight = true;
+        const fetchFn = scope.fetch || globalThis.fetch;
+        const upUrl = `${this.relayUrl}/v1/wt/http/up?sid=${encodeURIComponent(this.sid)}${this.tokenQuery("&")}`;
+
+        try {
+          while (!this.closed && this.queue.length > 0 && this.sid) {
+            if (this.flushTimer) {
+              clearTimeout(this.flushTimer);
+              this.flushTimer = null;
+            }
+            let batchBytes = 0;
+            let count = 0;
+            while (count < this.queue.length) {
+              const nextLen = this.queue[count].byteLength;
+              if (count > 0 && batchBytes + nextLen > 262144) {
+                break;
+              }
+              batchBytes += nextLen;
+              count++;
+            }
+            const chunks = this.queue.splice(0, count);
+            this.queuedBytes = Math.max(0, this.queuedBytes - batchBytes);
+
+            let body;
+            if (chunks.length === 1) {
+              body = chunks[0];
+            } else {
+              body = new Uint8Array(batchBytes);
+              let offset = 0;
+              for (const c of chunks) {
+                body.set(c, offset);
+                offset += c.byteLength;
+              }
+            }
+            this.inFlightBytes = body.byteLength;
+
+            try {
+              const resp = await fetchFn(upUrl, {
+                method: "POST",
+                mode: "cors",
+                credentials: "omit",
+                headers: { "Content-Type": "text/plain" },
+                body,
+                signal: this.abortCtrl.signal
+              });
+              if (!resp || !resp.ok) {
+                const status = resp ? resp.status : 0;
+                if (status === 401 || status === 403 || status === 404) {
+                  this._triggerUnexpectedClose();
+                  return;
+                }
+                this.consecutiveErrors++;
+                if (this.consecutiveErrors >= 5) {
+                  this._triggerUnexpectedClose();
+                  return;
+                }
+                await new Promise((r) => setTimeout(r, 50));
+              } else {
+                this.consecutiveErrors = 0;
+              }
+            } catch (err) {
+              if (this.closed) return;
+              logDebug("HTTP upstream post failed", err);
+              this.consecutiveErrors++;
+              if (this.consecutiveErrors >= 5) {
+                this._triggerUnexpectedClose();
+                return;
+              }
+              await new Promise((r) => setTimeout(r, 50));
+            } finally {
+              this.inFlightBytes = 0;
+            }
+          }
+        } finally {
+          this.inFlight = false;
+          this.inFlightBytes = 0;
+        }
+      }
+
+      close(closeCode, reason) {
+        if (this.closed) return;
+        this.closed = true;
+        this._onUnexpectedClose = null;
+        if (this.flushTimer) {
+          clearTimeout(this.flushTimer);
+          this.flushTimer = null;
+        }
+        this.queue = [];
+        this.queuedBytes = 0;
+        this.inFlightBytes = 0;
 
         const sid = this.sid;
         if (sid) {
@@ -765,13 +868,13 @@
         this._inStreams = new Map();
         this._pingTimer = null;
         this._pendingPings = new Map();
-        this._maxDatagramSize = 1200;
+        this._maxDatagramSize = DEFAULT_MAX_DATAGRAM_SIZE;
 
         this._stats = {
           smoothedRtt: 0,
-          minRtt: -1,
+          minRtt: 0,
           rttVariation: 0,
-          estimatedSendRate: -1,
+          estimatedSendRate: null,
           packetsSent: 0,
           bytesSent: 0,
           bytesSentOverhead: 0,
@@ -811,11 +914,14 @@
         });
 
         this._dgramReadController = null;
-        const dgramReadable = new ReadableStream({
-          start: (ctrl) => {
-            this._dgramReadController = ctrl;
-          }
-        });
+        const dgramReadable = new ReadableStream(
+          {
+            start: (ctrl) => {
+              this._dgramReadController = ctrl;
+            }
+          },
+          { highWaterMark: DGRAM_INCOMING_HWM }
+        );
 
         const makeDatagramWritable = () =>
           new WritableStream({
@@ -827,12 +933,20 @@
               const bytes = toUint8(chunk);
               if (bytes.byteLength > this._maxDatagramSize) {
                 this._stats.datagrams.lostOutgoing++;
-                throw new FakeWebTransportError("Datagram exceeds maxDatagramSize", "session");
+                this._stats.packetsLost++;
+                this._stats.bytesLost += bytes.byteLength;
+                return;
               }
               const ok = this._link.sendFrame(FRAME_DATAGRAM, 0, bytes);
               if (!ok) {
+                if (this._closedState !== "open" || !this._link) {
+                  this._stats.datagrams.lostOutgoing++;
+                  throw new FakeWebTransportError("WebTransport session is not open", "session");
+                }
                 this._stats.datagrams.lostOutgoing++;
-                throw new FakeWebTransportError("Datagram dropped due to congestion", "session");
+                this._stats.packetsLost++;
+                this._stats.bytesLost += bytes.byteLength;
+                return;
               }
               this._stats.packetsSent++;
               this._stats.bytesSent += bytes.byteLength;
@@ -902,7 +1016,7 @@
               return;
             }
             this._link = link;
-            this._maxDatagramSize = info.maxDatagramSize || 1200;
+            this._maxDatagramSize = info.maxDatagramSize || DEFAULT_MAX_DATAGRAM_SIZE;
             this._startPingLoop();
             emitTelemetry("info", "wt_ready", `Connected via ${mode.toUpperCase()} (${cfg.relayUrl})`);
             this._resolveReady();
@@ -969,7 +1083,7 @@
                 const prev = this._stats.smoothedRtt;
                 this._stats.smoothedRtt = prev === 0 ? rtt : prev * 0.8 + rtt * 0.2;
                 this._stats.rttVariation = Math.abs(rtt - this._stats.smoothedRtt);
-                if (this._stats.minRtt < 0 || rtt < this._stats.minRtt) {
+                if (this._stats.minRtt === 0 || rtt < this._stats.minRtt) {
                   this._stats.minRtt = rtt;
                 }
               }
@@ -977,11 +1091,16 @@
             return;
           }
           case FRAME_DATAGRAM: {
+            const ctrl = this._dgramReadController;
+            if (!ctrl || (typeof ctrl.desiredSize === "number" && ctrl.desiredSize <= 0)) {
+              this._stats.datagrams.droppedIncoming++;
+              return;
+            }
             const copy = new Uint8Array(frame.payload);
             this._stats.packetsReceived++;
             this._stats.bytesReceived += copy.byteLength;
             try {
-              this._dgramReadController?.enqueue(copy);
+              ctrl.enqueue(copy);
             } catch {
               this._stats.datagrams.droppedIncoming++;
             }
@@ -1002,8 +1121,8 @@
             });
             this._inStreams.set(streamId, { controller: readCtrl, closed: false });
             if (kind === STREAM_KIND_BIDI) {
+              this._outStreams.set(streamId, { open: true, stopped: false, stopCode: 0, controller: null });
               const writable = this._makeOutStreamWritable(streamId);
-              this._outStreams.set(streamId, { open: true });
               try {
                 this._inBidiController?.enqueue({ readable, writable });
               } catch {
@@ -1062,10 +1181,23 @@
             return;
           }
           case FRAME_STREAM_STOP_SENDING: {
+            const code =
+              frame.payload && frame.payload.byteLength >= 4
+                ? ((frame.payload[0] << 24) | (frame.payload[1] << 16) | (frame.payload[2] << 8) | frame.payload[3]) >>> 0
+                : 0;
             const out = this._outStreams.get(frame.streamId);
             if (out) {
+              this._outStreams.delete(frame.streamId);
               out.open = false;
               out.stopped = true;
+              out.stopCode = code;
+              if (out.controller) {
+                try {
+                  out.controller.error(new FakeWebTransportError("Stream stopped by peer", "stream", code));
+                } catch {
+                  // ignore
+                }
+              }
             }
             return;
           }
@@ -1162,20 +1294,40 @@
 
       _makeOutStreamWritable(streamId) {
         return new WritableStream({
+          start: (ctrl) => {
+            const st = this._outStreams.get(streamId);
+            if (st) st.controller = ctrl;
+          },
           write: async (chunk) => {
             const st = this._outStreams.get(streamId);
             if (this._closedState !== "open" || !this._link || !st || !st.open) {
-              throw new FakeWebTransportError("Stream is closed or stopped", "stream", 0);
+              throw new FakeWebTransportError("Stream is closed or stopped", "stream", st ? st.stopCode || 0 : 0);
             }
             const u8 = toUint8(chunk);
             for (let off = 0; off < u8.byteLength; off += MAX_STREAM_CHUNK) {
+              while (
+                this._closedState === "open" &&
+                this._link &&
+                st.open &&
+                typeof this._link.bufferedBytes === "function" &&
+                this._link.bufferedBytes() > STREAM_BACKPRESSURE_LIMIT
+              ) {
+                await new Promise((r) => setTimeout(r, 5));
+              }
+              if (this._closedState !== "open" || !this._link || !st.open) {
+                throw new FakeWebTransportError("Stream is closed or stopped", "stream", st.stopCode || 0);
+              }
               const slice = u8.subarray(off, Math.min(u8.byteLength, off + MAX_STREAM_CHUNK));
-              this._link.sendFrame(FRAME_STREAM_DATA, streamId, slice);
+              const ok = this._link.sendFrame(FRAME_STREAM_DATA, streamId, slice);
+              if (!ok) {
+                throw new FakeWebTransportError("Stream write failed", "stream", st.stopCode || 0);
+              }
               this._stats.bytesSent += slice.byteLength;
             }
           },
           close: async () => {
             const st = this._outStreams.get(streamId);
+            this._outStreams.delete(streamId);
             if (st && st.open) {
               st.open = false;
               this._link?.sendFrame(FRAME_STREAM_FIN, streamId, null);
@@ -1183,6 +1335,7 @@
           },
           abort: async () => {
             const st = this._outStreams.get(streamId);
+            this._outStreams.delete(streamId);
             if (st && st.open) {
               st.open = false;
               this._link?.sendFrame(FRAME_STREAM_RESET, streamId, encodeUint32(0));
@@ -1198,7 +1351,7 @@
         }
         const id = this._nextClientStreamId;
         this._nextClientStreamId += 2;
-        this._outStreams.set(id, { open: true });
+        this._outStreams.set(id, { open: true, stopped: false, stopCode: 0, controller: null });
         this._link.sendFrame(FRAME_STREAM_OPEN, id, new Uint8Array([STREAM_KIND_UNI]));
         return this._makeOutStreamWritable(id);
       }
@@ -1221,7 +1374,7 @@
           }
         });
         this._inStreams.set(id, { controller: readCtrl, closed: false });
-        this._outStreams.set(id, { open: true });
+        this._outStreams.set(id, { open: true, stopped: false, stopCode: 0, controller: null });
         this._link.sendFrame(FRAME_STREAM_OPEN, id, new Uint8Array([STREAM_KIND_BIDI]));
         return {
           readable,

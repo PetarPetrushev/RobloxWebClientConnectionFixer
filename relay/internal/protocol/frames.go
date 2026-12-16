@@ -34,7 +34,7 @@ const (
 const (
 	HeaderSize       = 5
 	MaxFramePayload  = 1 << 20 // 1 MiB
-	MaxStreamChunk   = 32 * 1024
+	MaxStreamChunk   = 16 * 1024
 	MaxCloseReason   = 1024
 )
 

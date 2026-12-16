@@ -125,6 +125,8 @@ async function runStaticChecks() {
   assert.equal(manifest.content_scripts.length, 2);
   assert.equal(manifest.content_scripts[0].world, "MAIN");
   assert.equal(manifest.content_scripts[0].run_at, "document_start");
+  assert.ok(manifest.content_scripts[0].js.includes("content/overlay.js"), "MAIN scripts must include content/overlay.js");
+  assert.ok(fs.existsSync(path.join(extDir, "content/overlay.js")), "Missing extension/content/overlay.js");
   assert.equal(manifest.content_scripts[1].world, "ISOLATED");
   assert.equal(manifest.content_scripts[1].run_at, "document_start");
 
@@ -142,10 +144,11 @@ async function runStaticChecks() {
   const removedHeaders = rules[0].action.responseHeaders.map((h) => h.header);
   assert.deepEqual(removedHeaders, ["content-security-policy", "content-security-policy-report-only"]);
 
-  // Ensure popup HTML has zero inline scripts or inline handlers
+  // Ensure popup HTML has zero inline scripts or inline handlers and includes showOverlay toggle
   const popupHtml = fs.readFileSync(path.join(extDir, "popup/popup.html"), "utf8");
   assert.ok(!/<script(?![^>]*\bsrc=)/i.test(popupHtml), "popup.html must not contain inline <script>");
   assert.ok(!/\son[a-z]+\s*=/i.test(popupHtml), "popup.html must not contain inline on* handlers");
+  assert.ok(popupHtml.includes('id="showOverlay"'), "popup.html must contain showOverlay toggle");
 }
 
 async function runParseAndWorkerHookChecks() {
@@ -284,12 +287,22 @@ async function runStabilityRegressionChecks() {
   }
 
   const { scope } = createMockScope({ WebSocket: FakeWebSocket });
+  const receivedStats = [];
+  const statsSub = new globalThis.BroadcastChannel("__rbx_wt_fixer_stats");
+  statsSub.unref?.();
+  statsSub.onmessage = (ev) => {
+    if (ev && ev.data && ev.data.tabId === "tab-stats-1") {
+      receivedStats.push(ev.data);
+    }
+  };
+
   evalShimInScope(scope, {
     enabled: true,
     relayUrl: "https://relay.example.com",
     authToken: "",
     transportMode: "ws",
-    interceptMode: "roblox"
+    interceptMode: "roblox",
+    __tabId: "tab-stats-1"
   });
 
   const wt = new scope.WebTransport("https://mock.qdmux.roblox.com:60451/wt");
@@ -345,6 +358,17 @@ async function runStabilityRegressionChecks() {
   }
   assert.equal(wt._outStreams.size, 0, `Expected _outStreams.size === 0, got ${wt._outStreams.size}`);
   wt.close({ closeCode: 0, reason: "" });
+
+  await new Promise((r) => setTimeout(r, 20));
+  statsSub.close();
+  const activeEv = receivedStats.find((s) => s.status === "active");
+  assert.ok(activeEv, "Expected at least one active STATS event over BroadcastChannel");
+  assert.equal(activeEv.transport, "ws");
+  const closedEv = [...receivedStats].reverse().find((s) => s.status === "closed");
+  assert.ok(closedEv, "Expected closed STATS event over BroadcastChannel");
+  assert.ok(closedEv.bytesSent > 0, `Expected closed bytesSent > 0, got ${closedEv.bytesSent}`);
+  assert.ok(closedEv.framesSent > 0, `Expected closed framesSent > 0, got ${closedEv.framesSent}`);
+  assert.ok(closedEv.framesReceived > 0, `Expected closed framesReceived > 0, got ${closedEv.framesReceived}`);
 
   // 4. HttpLink single-in-flight coalescing under burst
   let inFlight = 0;
@@ -419,6 +443,343 @@ async function runStabilityRegressionChecks() {
   wtHttp.close({ closeCode: 0, reason: "" });
   assert.equal(maxConcurrent, 1, `Expected maxConcurrent HTTP /up POSTs === 1, got ${maxConcurrent}`);
   assert.ok(upPosts >= 1 && upPosts <= 4, `Expected coalesced /up POSTs in [1..4], got ${upPosts}`);
+}
+
+async function runOverlayUnitChecks() {
+  console.log("[2.75/4] Checking Shadow DOM in-game overlay formatting, stats ingestion, and config toggles...");
+
+  class MockEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.id = "";
+      this.className = "";
+      this.style = {};
+      this.hidden = false;
+      this.attributes = new Map();
+      this.dataset = {};
+      this.children = [];
+      this._text = "";
+      this.shadowRoot = null;
+      this.adoptedStyleSheets = [];
+      this._listeners = new Map();
+      this.offsetWidth = 244;
+      this.offsetHeight = 160;
+      const self = this;
+      this.classList = {
+        _list() {
+          return self.className ? self.className.trim().split(/\s+/) : [];
+        },
+        contains(c) {
+          return this._list().includes(c);
+        },
+        add(...cs) {
+          const set = new Set(this._list());
+          for (const c of cs) set.add(c);
+          self.className = [...set].join(" ");
+        },
+        remove(...cs) {
+          const set = new Set(this._list());
+          for (const c of cs) set.delete(c);
+          self.className = [...set].join(" ");
+        },
+        toggle(c, force) {
+          const has = this.contains(c);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.add(c);
+          else this.remove(c);
+          return next;
+        }
+      };
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this._text + this.children.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+    }
+    setAttribute(k, v) {
+      const str = String(v);
+      this.attributes.set(k, str);
+      if (k === "id") this.id = str;
+      if (k === "class") this.className = str;
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[camel] = str;
+      }
+    }
+    getAttribute(k) {
+      if (k === "id") return this.id || null;
+      if (k === "class") return this.className || null;
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        if (camel in this.dataset) return this.dataset[camel];
+      }
+      return this.attributes.get(k) ?? null;
+    }
+    appendChild(node) {
+      if (node && node.tagName === "#FRAGMENT") {
+        for (const ch of node.children) this.children.push(ch);
+        node.children = [];
+        return node;
+      }
+      this.children.push(node);
+      return node;
+    }
+    append(...nodes) {
+      for (const n of nodes) this.appendChild(n);
+    }
+    attachShadow() {
+      this.shadowRoot = new MockEl("#SHADOW-ROOT");
+      return this.shadowRoot;
+    }
+    cloneNode(deep) {
+      const copy = new MockEl(this.tagName);
+      copy.id = this.id;
+      copy.className = this.className;
+      copy.hidden = this.hidden;
+      copy._text = this._text;
+      for (const [k, v] of this.attributes) copy.attributes.set(k, v);
+      copy.dataset = { ...this.dataset };
+      if (deep) {
+        for (const ch of this.children) copy.children.push(ch.cloneNode(true));
+      }
+      return copy;
+    }
+    querySelector(sel) {
+      const roleMatch = sel.match(/^\[data-role="([^"]+)"\]$/);
+      const classMatch = sel.match(/^\.([a-zA-Z0-9_-]+)$/);
+      const visit = (node) => {
+        for (const ch of node.children) {
+          if (roleMatch && ch.getAttribute("data-role") === roleMatch[1]) return ch;
+          if (classMatch && ch.classList.contains(classMatch[1])) return ch;
+          const found = visit(ch);
+          if (found) return found;
+        }
+        return null;
+      };
+      return visit(this);
+    }
+    addEventListener(t, fn) {
+      if (!this._listeners.has(t)) this._listeners.set(t, []);
+      this._listeners.get(t).push(fn);
+    }
+    dispatchEvent(ev) {
+      for (const fn of this._listeners.get(ev.type) || []) fn(ev);
+      return true;
+    }
+    blur() {}
+    getBoundingClientRect() {
+      return { left: 100, top: 16, width: 244, height: 160 };
+    }
+    showPopover() {
+      this._popoverOpen = true;
+    }
+    hidePopover() {
+      this._popoverOpen = false;
+    }
+    matches(sel) {
+      if (sel === ":popover-open") return Boolean(this._popoverOpen);
+      return false;
+    }
+  }
+
+  class MockTemplate extends MockEl {
+    constructor() {
+      super("template");
+      this.content = new MockEl("#fragment");
+    }
+    set innerHTML(html) {
+      const root = this.content;
+      root.children = [];
+      const stack = [root];
+      const re = /<\/([a-zA-Z0-9-]+)>|<([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+      let m;
+      while ((m = re.exec(String(html))) !== null) {
+        if (m[1]) {
+          if (stack.length > 1) stack.pop();
+        } else if (m[2]) {
+          const el = new MockEl(m[2]);
+          const attrRe = /([a-zA-Z0-9-]+)="([^"]*)"/g;
+          let am;
+          while ((am = attrRe.exec(m[3])) !== null) {
+            el.setAttribute(am[1], am[2]);
+          }
+          stack[stack.length - 1].children.push(el);
+          stack.push(el);
+        } else if (m[4]) {
+          if (m[4].trim()) stack[stack.length - 1]._text += m[4];
+        }
+      }
+    }
+  }
+
+  const announced = [];
+  const docEl = new MockEl("html");
+  const bodyEl = new MockEl("body");
+  docEl.appendChild(bodyEl);
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const storageMap = new Map();
+
+  const mockDocument = {
+    readyState: "complete",
+    documentElement: docEl,
+    body: bodyEl,
+    pointerLockElement: null,
+    ariaNotify: (msg) => announced.push(msg),
+    createElement: (tag) => (String(tag).toLowerCase() === "template" ? new MockTemplate() : new MockEl(tag)),
+    addEventListener: (t, fn) => {
+      if (!docListeners.has(t)) docListeners.set(t, []);
+      docListeners.get(t).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of docListeners.get(ev.type) || []) fn(ev);
+    }
+  };
+
+  class MockCSSStyleSheet {
+    replaceSync(text) {
+      this.css = text;
+    }
+  }
+
+  const overlayCtx = vm.createContext({
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    URL,
+    BroadcastChannel: globalThis.BroadcastChannel,
+    CSSStyleSheet: MockCSSStyleSheet,
+    CustomEvent: class CustomEvent {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    innerWidth: 1280,
+    innerHeight: 720,
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v))
+    },
+    document: mockDocument,
+    addEventListener: (t, fn) => {
+      if (!winListeners.has(t)) winListeners.set(t, []);
+      winListeners.get(t).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of winListeners.get(ev.type) || []) fn(ev);
+    },
+    __rbxWtOverlayInit: {
+      tabId: "tab-overlay-1",
+      config: {
+        enabled: true,
+        showOverlay: true,
+        relayUrl: "https://demo-8080.app.github.dev",
+        transportMode: "auto",
+        sessionBypass: false
+      }
+    }
+  });
+  overlayCtx.window = overlayCtx;
+  overlayCtx.top = overlayCtx;
+  overlayCtx.globalThis = overlayCtx;
+
+  const overlaySrc = fs.readFileSync(path.join(extDir, "content/overlay.js"), "utf8");
+  vm.runInContext(overlaySrc, overlayCtx);
+
+  const api = overlayCtx.__rbxWtOverlay;
+  assert.ok(api, "Expected window.__rbxWtOverlay to be initialized");
+  assert.equal(api.formatBytes(1536), "1.5 KB");
+  assert.equal(api.formatCount(2400), "2.4k");
+
+  let st = api.getState();
+  assert.equal(st.visible, true);
+  assert.equal(st.snapshot.statusLabel, "PROXY READY");
+
+  const host = docEl.children.find((c) => c.id === "__rbx-wt-fixer-hud-host");
+  assert.ok(host && host.shadowRoot, "Expected Shadow DOM host attached");
+  const hud = host.shadowRoot.querySelector(".hud");
+  assert.ok(hud && hud._popoverOpen, "Expected overlay promoted via showPopover()");
+
+  const pub = new globalThis.BroadcastChannel("__rbx_wt_fixer_stats");
+  pub.unref?.();
+  pub.postMessage({
+    type: "STATS",
+    tabId: "tab-overlay-1",
+    sessionId: "sess-ov-1",
+    status: "active",
+    transport: "ws",
+    relayUrl: "https://demo-8080.app.github.dev",
+    targetHost: "mock.qdmux.roblox.com:60451",
+    ts: Date.now(),
+    lastRtt: 38,
+    smoothedRtt: 42,
+    minRtt: 35,
+    rttVariation: 4,
+    bytesSent: 150000,
+    bytesReceived: 900000,
+    packetsSent: 120,
+    packetsReceived: 300,
+    framesSent: 420,
+    framesReceived: 580,
+    httpRequests: 1,
+    streamsOpened: 6,
+    droppedOutgoing: 0,
+    droppedIncoming: 0,
+    error: ""
+  });
+  // Verify stats from another tab are ignored
+  pub.postMessage({
+    type: "STATS",
+    tabId: "tab-other-99",
+    sessionId: "sess-other",
+    status: "active",
+    transport: "http",
+    bytesSent: 999999999,
+    bytesReceived: 999999999,
+    framesSent: 999999,
+    framesReceived: 999999
+  });
+
+  await new Promise((r) => setTimeout(r, 30));
+  pub.close();
+
+  st = api.getState();
+  assert.equal(st.snapshot.statusLabel, "PROXY ACTIVE");
+  assert.equal(st.snapshot.badge, "WSS");
+  assert.equal(Math.round(st.snapshot.rttMs), 42);
+  assert.equal(st.snapshot.totalBytes, 1050000);
+  assert.equal(st.snapshot.totalFrames, 1000);
+  assert.equal(hud.querySelector('[data-role="statusLabel"]').textContent, "PROXY ACTIVE");
+  assert.equal(hud.querySelector('[data-role="pingVal"]').textContent, "42 ms");
+  assert.equal(hud.querySelector('[data-role="trafficVal"]').textContent, "1.00 MB");
+  assert.equal(hud.querySelector('[data-role="reqVal"]').textContent, "1.0k");
+  assert.ok(announced.some((m) => m.includes("active")), "Expected discrete state transition ariaNotify");
+
+  // Toggle collapse
+  hud.querySelector('[data-role="collapseBtn"]').dispatchEvent({ type: "click", detail: 0 });
+  assert.equal(api.getState().collapsed, true);
+
+  // Hide and re-show via popup config event
+  overlayCtx.dispatchEvent(
+    new overlayCtx.CustomEvent("__rbxWtFixerConfigFromExt", {
+      detail: JSON.stringify({ enabled: true, showOverlay: false, relayUrl: "https://demo-8080.app.github.dev" })
+    })
+  );
+  assert.equal(api.getState().visible, false);
+  assert.equal(hud.hidden, true);
+
+  overlayCtx.dispatchEvent(
+    new overlayCtx.CustomEvent("__rbxWtFixerConfigFromExt", {
+      detail: JSON.stringify({ enabled: true, showOverlay: true, relayUrl: "https://demo-8080.app.github.dev" })
+    })
+  );
+  assert.equal(api.getState().visible, true);
+  assert.equal(hud.hidden, false);
 }
 
 async function runLiveE2EChecks() {
@@ -543,6 +904,7 @@ try {
   await runStaticChecks();
   await runParseAndWorkerHookChecks();
   await runStabilityRegressionChecks();
+  await runOverlayUnitChecks();
   await runLiveE2EChecks();
   console.log("SUCCESS: All extension checks passed.");
   process.exit(0);

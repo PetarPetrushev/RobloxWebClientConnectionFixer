@@ -4,6 +4,7 @@
   let cfg = {
     enabled: true,
     promptOnLoad: true,
+    showOverlay: true,
     relayUrl: "",
     authToken: "",
     transportMode: "auto",
@@ -21,6 +22,7 @@
     // ignore storage errors
   }
 
+  const tabId = "tab_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
   const parseRelay = globalThis.__rbxWtParseRelayInput;
   const installShim = globalThis.__rbxWtInstallShim;
 
@@ -67,10 +69,20 @@
     }
   }
 
+  const finalCfg = {
+    ...cfg,
+    __baseHref: window.location.href,
+    __tabId: tabId
+  };
+
+  if (window === window.top) {
+    window.__rbxWtOverlayInit = {
+      config: finalCfg,
+      tabId
+    };
+  }
+
   if (typeof installShim === "function") {
-    installShim(window, {
-      ...cfg,
-      __baseHref: window.location.href
-    });
+    installShim(window, finalCfg);
   }
 })();

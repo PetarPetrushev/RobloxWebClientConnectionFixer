@@ -64,6 +64,7 @@ Roblox Game Server (*.qdmux.roblox.com:<port>)
 Click the extension icon in Chrome's toolbar to configure or inspect live traffic:
 - **Enable Connection Fixer**: Toggle interception and `play.roblox.com` CSP relaxation on or off.
 - **Prompt for Relay Link on Roblox Load**: Toggle the startup `prompt()` dialog (keep off once your link is saved, or leave on to swap links easily).
+- **Show In-Game Status Overlay**: Toggle the floating in-game HUD on `play.roblox.com` displaying active proxy state (`PROXY ACTIVE` / `WSS` / `HTTPS`), live ping/jitter, proxied requests, traffic transferred, and live throughput (draggable & collapsible).
 - **Relay Server Link & Auth Token**: Paste any relay URL (including `https://.../?token=...`, which auto-extracts the token).
 - **Transport Mode**:
   - **Auto (Default)**: Tries **WebSocket over TLS (`wss://...:443/v1/wt`)** first for lowest latency; if blocked by a proxy, transparently falls back to **Pure HTTPS Streaming** (`/v1/wt/http/*`).

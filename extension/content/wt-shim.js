@@ -24,6 +24,9 @@
   function installShim(scope, initialConfig) {
     const VERSION = "1.0.0";
     const CHANNEL_NAME = "__rbx_wt_fixer_cfg";
+    const STATS_CHANNEL_NAME = "__rbx_wt_fixer_stats";
+    const STATS_INTERVAL_MS = 500;
+    let sessionSeq = 0;
 
     const FRAME_OPEN = 0x01;
     const FRAME_OPEN_OK = 0x02;
@@ -79,6 +82,7 @@
       config: {
         enabled: true,
         promptOnLoad: true,
+        showOverlay: true,
         relayUrl: "",
         authToken: "",
         transportMode: "auto",
@@ -86,13 +90,18 @@
         debugLogs: false,
         sessionBypass: false,
         __baseHref: "",
+        __tabId: "",
         ...(initialConfig || {})
       }
     };
 
     function normalizeConfig(cfg) {
       if (!cfg) return;
+      const preservedTabId = state.config.__tabId;
       const merged = { ...state.config, ...cfg };
+      if (!merged.__tabId && preservedTabId) {
+        merged.__tabId = preservedTabId;
+      }
       if (merged.relayUrl) {
         try {
           const parsed = localParseRelay(merged.relayUrl);
@@ -144,6 +153,36 @@
         };
       } catch {
         bc = null;
+      }
+    }
+
+    let statsBc = null;
+    if (typeof BroadcastCh === "function") {
+      try {
+        statsBc = new BroadcastCh(STATS_CHANNEL_NAME);
+        if (typeof statsBc.unref === "function") {
+          statsBc.unref();
+        }
+      } catch {
+        statsBc = null;
+      }
+    }
+
+    function publishStats(payload) {
+      if (statsBc) {
+        try {
+          statsBc.postMessage(payload);
+          return;
+        } catch {
+          // fallback to CustomEvent in main window
+        }
+      }
+      try {
+        if (typeof scope.dispatchEvent === "function" && typeof scope.CustomEvent === "function" && scope.window === scope) {
+          scope.dispatchEvent(new scope.CustomEvent("__rbxWtFixerStats", { detail: payload }));
+        }
+      } catch {
+        // ignore
       }
     }
 
@@ -378,6 +417,9 @@
         this.authToken = authToken;
         this.ws = null;
         this.kind = "ws";
+        this.framesSent = 0;
+        this.framesReceived = 0;
+        this.httpRequests = 0;
       }
 
       bufferedBytes() {
@@ -432,6 +474,8 @@
             try {
               const raw = encodeFrameRaw(FRAME_OPEN, 0, encoder.encode(JSON.stringify(openReq)));
               ws.send(raw);
+              this.httpRequests++;
+              this.framesSent++;
             } catch (err) {
               if (!settled) {
                 settled = true;
@@ -446,6 +490,7 @@
           const handleBytes = (bytes) => {
             try {
               const frame = decodeFrameRaw(bytes);
+              this.framesReceived++;
               if (!settled) {
                 clearTimeout(timer);
                 if (frame.type === FRAME_OPEN_OK) {
@@ -532,6 +577,7 @@
         }
         try {
           this.ws.send(encodeFrameRaw(type, streamId, payload));
+          this.framesSent++;
           return true;
         } catch {
           return false;
@@ -542,6 +588,7 @@
         try {
           if (this.ws && this.ws.readyState === 1) {
             this.ws.send(encodeFrameRaw(FRAME_CLOSE, 0, encodeClosePayload(closeCode, reason)));
+            this.framesSent++;
           }
         } catch {
           // ignore
@@ -571,6 +618,9 @@
         this._onUnexpectedClose = null;
         this.closed = false;
         this.kind = "http";
+        this.framesSent = 0;
+        this.framesReceived = 0;
+        this.httpRequests = 0;
       }
 
       bufferedBytes() {
@@ -590,6 +640,7 @@
         const openUrl = `${this.relayUrl}/v1/wt/http/open${this.tokenQuery("?")}`;
         let resp;
         try {
+          this.httpRequests++;
           resp = await fetchFn(openUrl, {
             method: "POST",
             mode: "cors",
@@ -623,6 +674,7 @@
         const downUrl = `${this.relayUrl}/v1/wt/http/down?sid=${encodeURIComponent(this.sid)}${this.tokenQuery("&")}`;
         let downResp;
         try {
+          this.httpRequests++;
           downResp = await fetchFn(downUrl, {
             method: "GET",
             mode: "cors",
@@ -650,6 +702,7 @@
               if (done) break;
               const frames = acc.push(value);
               for (const f of frames) {
+                this.framesReceived++;
                 onFrame(f);
               }
             }
@@ -697,6 +750,7 @@
         const encoded = encodeFrameLengthPrefixed(type, streamId, payload);
         this.queue.push(encoded);
         this.queuedBytes += encoded.byteLength;
+        this.framesSent++;
         if (!this.inFlight) {
           if (this.queuedBytes >= HTTP_BATCH_MAX_BYTES) {
             if (this.flushTimer) {
@@ -753,6 +807,7 @@
             this.inFlightBytes = body.byteLength;
 
             try {
+              this.httpRequests++;
               const resp = await fetchFn(upUrl, {
                 method: "POST",
                 mode: "cors",
@@ -812,6 +867,7 @@
           const fetchFn = scope.fetch || globalThis.fetch;
           const closeUrl = `${this.relayUrl}/v1/wt/http/close?sid=${encodeURIComponent(sid)}${this.tokenQuery("&")}`;
           try {
+            this.httpRequests++;
             fetchFn(closeUrl, {
               method: "POST",
               mode: "cors",
@@ -867,10 +923,23 @@
         this._outStreams = new Map();
         this._inStreams = new Map();
         this._pingTimer = null;
+        this._statsTimer = null;
         this._pendingPings = new Map();
         this._maxDatagramSize = DEFAULT_MAX_DATAGRAM_SIZE;
 
+        this._sessionId = "s_" + (++sessionSeq) + "_" + Math.random().toString(36).slice(2, 6);
+        this._targetHost = parsedUrl.host;
+        this._relayUrl = cfg.relayUrl;
+        this._status = "connecting";
+        this._activeTransport = "";
+        this._lastError = "";
+        this._streamsOpened = 0;
+        this._finalFramesSent = 0;
+        this._finalFramesReceived = 0;
+        this._finalHttpRequests = 0;
+
         this._stats = {
+          lastRtt: 0,
           smoothedRtt: 0,
           minRtt: 0,
           rttVariation: 0,
@@ -967,6 +1036,8 @@
       }
 
       async _startConnection(cfg) {
+        this._emitStats();
+
         const origin =
           (scope.location && scope.location.origin && scope.location.origin !== "null"
             ? scope.location.origin
@@ -1017,7 +1088,12 @@
             }
             this._link = link;
             this._maxDatagramSize = info.maxDatagramSize || DEFAULT_MAX_DATAGRAM_SIZE;
+            this._status = "active";
+            this._activeTransport = mode;
+            this._lastError = "";
             this._startPingLoop();
+            this._startStatsLoop();
+            this._emitStats();
             emitTelemetry("info", "wt_ready", `Connected via ${mode.toUpperCase()} (${cfg.relayUrl})`);
             this._resolveReady();
             return;
@@ -1042,6 +1118,9 @@
           const finalErr = lastErr instanceof Error
             ? lastErr
             : new FakeWebTransportError(String(lastErr || "Opening handshake failed."), "session");
+          this._status = "error";
+          this._lastError = finalErr.message;
+          this._emitStats();
           emitTelemetry("error", "wt_error", finalErr.message);
           this._rejectReady(finalErr);
           this._rejectClosed(finalErr);
@@ -1066,7 +1145,49 @@
           this._link.sendFrame(FRAME_PING, 0, buf);
         };
         this._pingTimer = setInterval(sendPing, 2000);
+        if (this._pingTimer && typeof this._pingTimer.unref === "function") {
+          this._pingTimer.unref();
+        }
         sendPing();
+      }
+
+      _startStatsLoop() {
+        if (this._statsTimer) {
+          clearInterval(this._statsTimer);
+        }
+        this._statsTimer = setInterval(() => this._emitStats(), STATS_INTERVAL_MS);
+        if (this._statsTimer && typeof this._statsTimer.unref === "function") {
+          this._statsTimer.unref();
+        }
+      }
+
+      _emitStats() {
+        const link = this._link;
+        publishStats({
+          type: "STATS",
+          tabId: state.config.__tabId || "",
+          sessionId: this._sessionId,
+          status: this._status,
+          transport: this._activeTransport,
+          relayUrl: this._relayUrl,
+          targetHost: this._targetHost,
+          ts: Date.now(),
+          lastRtt: this._stats.lastRtt,
+          smoothedRtt: this._stats.smoothedRtt,
+          minRtt: this._stats.minRtt,
+          rttVariation: this._stats.rttVariation,
+          bytesSent: this._stats.bytesSent,
+          bytesReceived: this._stats.bytesReceived,
+          packetsSent: this._stats.packetsSent,
+          packetsReceived: this._stats.packetsReceived,
+          framesSent: link ? link.framesSent : this._finalFramesSent,
+          framesReceived: link ? link.framesReceived : this._finalFramesReceived,
+          httpRequests: link ? link.httpRequests : this._finalHttpRequests,
+          streamsOpened: this._streamsOpened,
+          droppedOutgoing: this._stats.datagrams.lostOutgoing,
+          droppedIncoming: this._stats.datagrams.droppedIncoming,
+          error: this._lastError
+        });
       }
 
       _handleFrame(frame) {
@@ -1080,6 +1201,7 @@
               if (sentAt !== undefined) {
                 this._pendingPings.delete(id);
                 const rtt = Math.max(0.1, performance.now() - sentAt);
+                this._stats.lastRtt = rtt;
                 const prev = this._stats.smoothedRtt;
                 this._stats.smoothedRtt = prev === 0 ? rtt : prev * 0.8 + rtt * 0.2;
                 this._stats.rttVariation = Math.abs(rtt - this._stats.smoothedRtt);
@@ -1107,6 +1229,7 @@
             return;
           }
           case FRAME_STREAM_OPEN: {
+            this._streamsOpened++;
             const kind = frame.payload && frame.payload.byteLength > 0 ? frame.payload[0] : STREAM_KIND_UNI;
             const streamId = frame.streamId;
             let readCtrl = null;
@@ -1227,7 +1350,10 @@
       _finishClean(closeCode, reason) {
         if (this._closedState === "closed") return;
         this._closedState = "closed";
+        this._status = "closed";
+        this._lastError = "";
         this._stopTimersAndLink(closeCode, reason, false);
+        this._emitStats();
         emitTelemetry("info", "wt_closed", `Closed cleanly (code=${closeCode}, reason=${reason || ""})`);
         this._resolveClosed({ closeCode: closeCode >>> 0, reason: String(reason || "") });
         this._cleanupStreams(null);
@@ -1236,7 +1362,10 @@
       _finishError(err) {
         if (this._closedState === "closed") return;
         this._closedState = "closed";
+        this._status = "error";
+        this._lastError = err && err.message ? err.message : "Connection error";
         this._stopTimersAndLink(0, "", false);
+        this._emitStats();
         this._rejectReady(err);
         this._rejectClosed(err);
         this._cleanupStreams(err);
@@ -1247,9 +1376,12 @@
           clearInterval(this._pingTimer);
           this._pingTimer = null;
         }
+        if (this._statsTimer) {
+          clearInterval(this._statsTimer);
+          this._statsTimer = null;
+        }
         if (this._link) {
           const link = this._link;
-          this._link = null;
           if (sendCloseFrame) {
             link.close(closeCode, reason);
           } else {
@@ -1260,6 +1392,10 @@
               // ignore
             }
           }
+          this._finalFramesSent = link.framesSent || 0;
+          this._finalFramesReceived = link.framesReceived || 0;
+          this._finalHttpRequests = link.httpRequests || 0;
+          this._link = null;
         }
       }
 
@@ -1351,6 +1487,7 @@
         }
         const id = this._nextClientStreamId;
         this._nextClientStreamId += 2;
+        this._streamsOpened++;
         this._outStreams.set(id, { open: true, stopped: false, stopCode: 0, controller: null });
         this._link.sendFrame(FRAME_STREAM_OPEN, id, new Uint8Array([STREAM_KIND_UNI]));
         return this._makeOutStreamWritable(id);
@@ -1363,6 +1500,7 @@
         }
         const id = this._nextClientStreamId;
         this._nextClientStreamId += 2;
+        this._streamsOpened++;
         let readCtrl = null;
         const readable = new ReadableStream({
           start: (c) => {
@@ -1388,7 +1526,10 @@
         const reason = closeInfo && typeof closeInfo.reason === "string" ? closeInfo.reason : "";
         const hadLink = Boolean(this._link);
         this._closedState = "closed";
+        this._status = "closed";
+        this._lastError = "";
         this._stopTimersAndLink(closeCode, reason, true);
+        this._emitStats();
         if (!hadLink) {
           this._rejectReady(new FakeWebTransportError("WebTransport closed before ready", "session"));
         }

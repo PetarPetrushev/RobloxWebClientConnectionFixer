@@ -1,6 +1,7 @@
 const els = {
   enabled: document.getElementById("enabled"),
   promptOnLoad: document.getElementById("promptOnLoad"),
+  showOverlay: document.getElementById("showOverlay"),
   relayUrl: document.getElementById("relayUrl"),
   authToken: document.getElementById("authToken"),
   transportMode: document.getElementById("transportMode"),
@@ -77,6 +78,7 @@ function readFormConfig() {
   return {
     enabled: els.enabled.checked,
     promptOnLoad: els.promptOnLoad.checked,
+    showOverlay: els.showOverlay.checked,
     relayUrl,
     authToken,
     transportMode: els.transportMode.value,
@@ -88,6 +90,7 @@ function readFormConfig() {
 function applyConfigToForm(cfg) {
   els.enabled.checked = Boolean(cfg.enabled);
   els.promptOnLoad.checked = Boolean(cfg.promptOnLoad);
+  els.showOverlay.checked = cfg.showOverlay !== false;
   els.relayUrl.value = cfg.relayUrl || "";
   els.authToken.value = cfg.authToken || "";
   els.transportMode.value = cfg.transportMode || "auto";
@@ -121,6 +124,7 @@ async function saveConfig() {
 
 els.enabled.addEventListener("change", saveConfig);
 els.promptOnLoad.addEventListener("change", saveConfig);
+els.showOverlay.addEventListener("change", saveConfig);
 els.saveBtn.addEventListener("click", saveConfig);
 
 els.testBtn.addEventListener("click", async () => {

@@ -6,6 +6,7 @@ const RULESET_ID = "csp_relax";
 const DEFAULT_CONFIG = {
   enabled: true,
   promptOnLoad: true,
+  showOverlay: true,
   relayUrl: "",
   authToken: "",
   transportMode: "auto", // "auto" | "ws" | "http"
